@@ -1,0 +1,71 @@
+name: Sync Spamhaus DROP Lists
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and convert Spamhaus DROP feeds
+        run: |
+          set -euo pipefail
+
+          fetch_and_extract() {
+            local url="$1"
+            local out_file="$2"
+            local tmp_json tmp_out
+
+            tmp_json="$(mktemp)"
+            tmp_out="$(mktemp)"
+            trap 'rm -f "$tmp_json" "$tmp_out"' RETURN
+
+            curl -fsSL --retry 3 --max-time 30 \
+              -A "unifi-drop-builder/1.0" \
+              "$url" -o "$tmp_json"
+
+            jq -r '
+              def extract:
+                if type == "array" then .[] | extract
+                elif type == "object" and has("cidr") and (.cidr | type == "string") then .cidr
+                else empty
+                end;
+              extract
+            ' "$tmp_json" \
+              | tr -d '\r' \
+              | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | grep -v '^$' \
+              | sort -u > "$tmp_out"
+
+            if [ ! -s "$tmp_out" ]; then
+              echo "Refusing to write empty list for $out_file" >&2
+              exit 1
+            fi
+
+            mv "$tmp_out" "$out_file"
+            trap - RETURN
+            rm -f "$tmp_json"
+          }
+
+          fetch_and_extract "https://www.spamhaus.org/drop/drop_v4.json" "drop-v4.txt"
+          fetch_and_extract "https://www.spamhaus.org/drop/drop_v6.json" "drop-v6.txt"
+
+      - name: Commit updated lists
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add drop-v4.txt drop-v6.txt
+          if git diff --cached --quiet; then
+            echo "No CIDR changes."
+            exit 0
+          fi
+          git commit -m "Update Spamhaus DROP lists"
+          git push
